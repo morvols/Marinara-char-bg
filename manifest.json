@@ -3,7 +3,7 @@
   "version": 1,
   "config": {
     "name": "갤러리 배경 디렉터",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "description": "매 턴 대화 상황에 맞춰 캐릭터 갤러리 일러스트를 AI(주력·예비 폴백)가 골라 채팅방 배경으로 전환하고, 한글 파일명 자동 보존·일괄 복구 및 비전(VL) 상황 키워드 자동 생성을 지원합니다.",
     "runtime": "client",
     "enabled": false,

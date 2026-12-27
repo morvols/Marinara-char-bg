@@ -1,4 +1,4 @@
-// 갤러리 배경 디렉터 (Character Gallery Background Director) v1.0.3
+// 갤러리 배경 디렉터 (Character Gallery Background Director) v1.0.4
 // Marinara Engine Personal Extension (client / full_page_access)
 
 const M = typeof marinara !== 'undefined' ? marinara : null;
@@ -7,6 +7,7 @@ const apiFetch = (url, init) => (M?.fetch ? M.fetch(url, init) : rawFetch(url, i
 
 const DEFAULTS = {
   enabled: true,
+  activationMode: 'per-chat', // 'per-chat' (켠 채팅방만 작동) | 'all-except' (모든 방 기본 작동)
   autoPreserveUploadNames: true,
   primaryConnectionId: '',
   fallbackConnectionId: '',
@@ -21,7 +22,9 @@ const DEFAULTS = {
   blurPx: 0,        // 0..16 (px)
   imgOpacity: 100,  // 20..100 (%)
   fabPos: null,     // { right, bottom } 사용자 드래그 위치
-  disabledChats: {},
+  enabledChats: {}, // activationMode === 'per-chat' 일 때 켜 둔 채팅방
+  disabledChats: {},// activationMode === 'all-except' 일 때 꺼 둔 채팅방
+  chatConfigs: {},  // chatId -> { fitMode, focalY, dimOpacity, blurPx, imgOpacity, eagerSwitch }
   excludedImages: {},
   nameOverrides: {},
   tagOverrides: {},
@@ -91,6 +94,16 @@ function isSafeSameOriginUrl(rawUrl) {
   }
 }
 
+function urlBelongsToChatCharacters(rawUrl, chatData) {
+  if (!isSafeSameOriginUrl(rawUrl)) return false;
+  const m = String(rawUrl).match(/\/api\/characters\/([^/]+)\/gallery\/file\//);
+  if (!m) return true;
+  const ownerCharId = decodeURIComponent(m[1]);
+  const charIds = Array.isArray(chatData?.characterIds) ? chatData.characterIds : [];
+  if (charIds.length === 0) return true;
+  return charIds.includes(ownerCharId);
+}
+
 function setStatus(msg) {
   statusText = msg;
   updateLauncherIndicators();
@@ -103,16 +116,30 @@ async function loadState() {
     const localRaw = localStorage.getItem('cgbg-director-v1');
     const localObj = localRaw ? JSON.parse(localRaw) : null;
     const remoteObj = M?.storage ? await M.storage.get() : null;
-    if (remoteObj && Object.keys(remoteObj).length > 0) {
-      state = { ...DEFAULTS, ...remoteObj };
-    } else if (localObj && typeof localObj === 'object') {
-      state = { ...DEFAULTS, ...localObj };
-      if (M?.storage) await M.storage.patch(state).catch(() => {});
+    const loaded = (remoteObj && Object.keys(remoteObj).length > 0) ? remoteObj : localObj;
+
+    if (loaded && typeof loaded === 'object') {
+      const hadActivationMode = typeof loaded.activationMode === 'string';
+      state = { ...DEFAULTS, ...loaded };
+      if (!state.nameOverrides || typeof state.nameOverrides !== 'object') state.nameOverrides = {};
+      if (!state.tagOverrides || typeof state.tagOverrides !== 'object') state.tagOverrides = {};
+      if (!state.excludedImages || typeof state.excludedImages !== 'object') state.excludedImages = {};
+      if (!state.enabledChats || typeof state.enabledChats !== 'object') state.enabledChats = {};
+      if (!state.disabledChats || typeof state.disabledChats !== 'object') state.disabledChats = {};
+      if (!state.chatConfigs || typeof state.chatConfigs !== 'object') state.chatConfigs = {};
+      if (!state.chatBgCache || typeof state.chatBgCache !== 'object') state.chatBgCache = {};
+
+      // 이전 버전에서 이미 배경이 적용되었던 채팅방은 per-chat 전환 시 자동으로 켜짐 목록에 보존
+      if (!hadActivationMode) {
+        state.activationMode = 'per-chat';
+        for (const cid of Object.keys(state.chatBgCache)) {
+          if (!state.disabledChats[cid]) state.enabledChats[cid] = true;
+        }
+        saveState(true);
+      } else if (!remoteObj || Object.keys(remoteObj).length === 0) {
+        saveState(true);
+      }
     }
-    if (!state.nameOverrides || typeof state.nameOverrides !== 'object') state.nameOverrides = {};
-    if (!state.tagOverrides || typeof state.tagOverrides !== 'object') state.tagOverrides = {};
-    if (!state.excludedImages || typeof state.excludedImages !== 'object') state.excludedImages = {};
-    if (!state.disabledChats || typeof state.disabledChats !== 'object') state.disabledChats = {};
   } catch (err) {
     logWarn('설정 로드 실패:', err);
   }
@@ -128,6 +155,7 @@ function saveState(immediate = false) {
     saveTimer = null;
     const payload = {
       enabled: state.enabled,
+      activationMode: state.activationMode,
       autoPreserveUploadNames: state.autoPreserveUploadNames,
       primaryConnectionId: state.primaryConnectionId,
       fallbackConnectionId: state.fallbackConnectionId,
@@ -142,11 +170,13 @@ function saveState(immediate = false) {
       blurPx: state.blurPx,
       imgOpacity: state.imgOpacity,
       fabPos: state.fabPos,
-      disabledChats: state.disabledChats,
+      enabledChats: trimMapObject(state.enabledChats, 200),
+      disabledChats: trimMapObject(state.disabledChats, 200),
+      chatConfigs: trimMapObject(state.chatConfigs, 150),
       excludedImages: state.excludedImages,
       nameOverrides: trimMapObject(state.nameOverrides, 2500),
       tagOverrides: trimMapObject(state.tagOverrides, 2500),
-      chatBgCache: trimMapObject(state.chatBgCache, 80),
+      chatBgCache: trimMapObject(state.chatBgCache, 120),
       messageBgMap: trimMapObject(state.messageBgMap, 250)
     };
     M.storage.patch(payload).catch(e => logWarn('스토리지 저장 실패:', e));
@@ -175,7 +205,53 @@ function getChatIdFromUrl() {
 
 function isEnabledForChat(chatId) {
   if (!state.enabled || !chatId) return false;
+  if (state.activationMode === 'per-chat') {
+    return !!state.enabledChats?.[chatId];
+  }
   return !state.disabledChats?.[chatId];
+}
+
+function setChatEnabled(chatId, on) {
+  if (!chatId) return;
+  if (state.activationMode === 'per-chat') {
+    if (on) state.enabledChats[chatId] = true;
+    else delete state.enabledChats[chatId];
+  } else {
+    if (on) delete state.disabledChats[chatId];
+    else state.disabledChats[chatId] = true;
+  }
+}
+
+function getEffectiveVisualConfig(chatId = activeChatId) {
+  const custom = chatId ? state.chatConfigs?.[chatId] : null;
+  if (custom && typeof custom === 'object') {
+    return {
+      isCustom: true,
+      fitMode: custom.fitMode ?? state.fitMode ?? 'cover',
+      focalY: Number(custom.focalY ?? state.focalY ?? 22),
+      dimOpacity: Number(custom.dimOpacity ?? state.dimOpacity ?? 24),
+      blurPx: Number(custom.blurPx ?? state.blurPx ?? 0),
+      imgOpacity: Number(custom.imgOpacity ?? state.imgOpacity ?? 100),
+      eagerSwitch: custom.eagerSwitch ?? state.eagerSwitch ?? false
+    };
+  }
+  return {
+    isCustom: false,
+    fitMode: state.fitMode ?? 'cover',
+    focalY: Number(state.focalY ?? 22),
+    dimOpacity: Number(state.dimOpacity ?? 24),
+    blurPx: Number(state.blurPx ?? 0),
+    imgOpacity: Number(state.imgOpacity ?? 100),
+    eagerSwitch: !!state.eagerSwitch
+  };
+}
+
+function updateVisualSetting(key, value, chatId = activeChatId) {
+  if (chatId && state.chatConfigs?.[chatId]) {
+    state.chatConfigs[chatId][key] = value;
+  } else {
+    state[key] = value;
+  }
 }
 
 function extractErrorDetail(rawBody, status) {
@@ -559,14 +635,15 @@ function findChatSurfaceElement() {
   return null;
 }
 
-function applyStageCssVars(el = stageEl) {
+function applyStageCssVars(el = stageEl, chatId = activeChatId) {
   if (!el) return;
-  el.dataset.fit = state.fitMode || 'cover';
-  el.style.setProperty('--cgbg-focal-y', `${Number(state.focalY ?? 22)}%`);
-  el.style.setProperty('--cgbg-dim', String(Number(state.dimOpacity ?? 24) / 100));
-  el.style.setProperty('--cgbg-blur', `${Number(state.blurPx ?? 0)}px`);
-  el.style.setProperty('--cgbg-scale', Number(state.blurPx ?? 0) > 0 ? '1.04' : '1');
-  el.style.setProperty('--cgbg-opacity', String(Number(state.imgOpacity ?? 100) / 100));
+  const cfg = getEffectiveVisualConfig(chatId);
+  el.dataset.fit = cfg.fitMode || 'cover';
+  el.style.setProperty('--cgbg-focal-y', `${cfg.focalY}%`);
+  el.style.setProperty('--cgbg-dim', String(cfg.dimOpacity / 100));
+  el.style.setProperty('--cgbg-blur', `${cfg.blurPx}px`);
+  el.style.setProperty('--cgbg-scale', cfg.blurPx > 0 ? '1.04' : '1');
+  el.style.setProperty('--cgbg-opacity', String(cfg.imgOpacity / 100));
 }
 
 function ensureStageMounted() {
@@ -577,8 +654,8 @@ function ensureStageMounted() {
   const host = findChatSurfaceElement();
   if (!host) return null;
 
-  if (stageEl && stageHost === host && stageEl.isConnected) {
-    applyStageCssVars(stageEl);
+  if (stageEl && stageHost === host && stageEl.isConnected && stageEl.dataset.chatId === activeChatId) {
+    applyStageCssVars(stageEl, activeChatId);
     return stageEl;
   }
 
@@ -589,6 +666,7 @@ function ensureStageMounted() {
 
   stageEl = document.createElement('div');
   stageEl.className = 'cgbg-stage';
+  stageEl.dataset.chatId = activeChatId;
 
   blurLayer = document.createElement('img');
   blurLayer.className = 'cgbg-backdrop-blur';
@@ -606,7 +684,7 @@ function ensureStageMounted() {
   dimEl.className = 'cgbg-dim';
 
   stageEl.append(blurLayer, layerA, layerB, dimEl);
-  applyStageCssVars(stageEl);
+  applyStageCssVars(stageEl, activeChatId);
 
   const overlay = host.querySelector(':scope > .rpg-overlay');
   const nativeBg = host.querySelector(':scope > img.mari-background');
@@ -636,8 +714,23 @@ function unmountStage() {
   currentDisplayedUrl = '';
 }
 
+function clearChatGalleryBackground(chatId = activeChatId) {
+  if (!chatId) return;
+  delete state.chatBgCache[chatId];
+  saveState(true);
+  if (chatId === activeChatId) {
+    unmountStage();
+  }
+}
+
 function crossfadeToUrl(url, { persist = true, chatId = activeChatId } = {}) {
   if (!url || !isSafeSameOriginUrl(url) || !chatId || !isEnabledForChat(chatId)) return;
+  if (chatId !== activeChatId) {
+    state.chatBgCache[chatId] = url;
+    saveState(false);
+    return;
+  }
+
   const stage = ensureStageMounted();
   state.chatBgCache[chatId] = url;
   saveState(false);
@@ -657,9 +750,10 @@ function crossfadeToUrl(url, { persist = true, chatId = activeChatId } = {}) {
   const nextIdx = activeLayerIdx === 0 ? 1 : 0;
   const nextImg = nextIdx === 0 ? layerA : layerB;
   const prevImg = nextIdx === 0 ? layerB : layerA;
+  const expectedChatId = chatId;
 
   const commitFade = () => {
-    if (!stageEl || !stageHost) return;
+    if (!stageEl || !stageHost || activeChatId !== expectedChatId) return;
     stageHost.dataset.cgbgMounted = '1';
     stageHost.dataset.cgbgHost = '1';
     if (blurLayer) {
@@ -812,7 +906,13 @@ function parsePickedIndex(rawText, maxIndex) {
 }
 
 async function pickBackgroundForTurn(chatId, recentMessages, { manual = false } = {}) {
-  if (!alive || !chatId || (!manual && !isEnabledForChat(chatId))) return;
+  if (!alive || !chatId) return;
+  if (manual && !isEnabledForChat(chatId)) {
+    setChatEnabled(chatId, true);
+    saveState(true);
+    updateLauncherIndicators();
+  }
+  if (!isEnabledForChat(chatId)) return;
   if (busyPicking) return;
   if (!state.primaryConnectionId && !state.fallbackConnectionId) {
     if (manual) setStatus('주력 또는 예비 모델을 먼저 설정해 주세요.');
@@ -824,10 +924,12 @@ async function pickBackgroundForTurn(chatId, recentMessages, { manual = false } 
   setStatus('대사 상황에 맞는 갤러리 배경 고르는 중...');
 
   try {
-    if (!activeChatData || activeChatData.id !== chatId) {
-      activeChatData = await fetchJson(`/api/chats/${encodeURIComponent(chatId)}`);
-    }
-    const candidates = await buildChatCandidates(activeChatData);
+    const chatData = (activeChatData && activeChatData.id === chatId)
+      ? activeChatData
+      : await fetchJson(`/api/chats/${encodeURIComponent(chatId)}`);
+    if (chatId === activeChatId) activeChatData = chatData;
+
+    const candidates = await buildChatCandidates(chatData);
     if (candidates.length === 0) {
       setStatus('선택 가능한 캐릭터 갤러리 이미지가 없습니다.');
       return;
@@ -850,6 +952,7 @@ async function pickBackgroundForTurn(chatId, recentMessages, { manual = false } 
       return;
     }
 
+    const cfg = getEffectiveVisualConfig(chatId);
     const capped = candidates.slice(0, MAX_CANDIDATES);
     const currentIdx = capped.findIndex(c => c.url === currentDisplayedUrl) + 1;
     const catalogLines = capped.map((c, idx) => {
@@ -857,7 +960,7 @@ async function pickBackgroundForTurn(chatId, recentMessages, { manual = false } 
       return `${idx + 1}. ${c.label}${tagPart}`;
     }).join('\n');
 
-    const switchPolicy = state.eagerSwitch
+    const switchPolicy = cfg.eagerSwitch
       ? '이번 턴에 등장한 인물·감정·표정·상황에 가장 잘 어울리는 번호를 적극적으로 선택하라.'
       : `현재 적용된 배경 번호는 ${currentIdx || '없음'}이다. 등장인물·장소·감정·행동·분위기에 더 잘 맞는 이미지가 있으면 그 번호를 고르고, 기존 배경이 여전히 가장 자연스러우면 ${currentIdx || 1}을 선택하라.`;
 
@@ -1118,7 +1221,7 @@ function watchGenerateSseResponse(res, chatIdAtStart) {
             ) {
               const targetChat = evt.data.chatId || chatIdAtStart || getChatIdFromUrl();
               const turnKey = `${targetChat}:${evt.data.id || Date.now()}:${evt.data.content?.length || 0}`;
-              if (targetChat && turnKey !== lastHandledTurnKey) {
+              if (targetChat && isEnabledForChat(targetChat) && turnKey !== lastHandledTurnKey) {
                 lastHandledTurnKey = turnKey;
                 triggered = true;
                 pickBackgroundForTurn(targetChat, [evt.data]);
@@ -1248,6 +1351,8 @@ function installNetworkObservers() {
   };
 }
 
+let routeSyncSeq = 0;
+
 async function syncCurrentChatRoute() {
   const cid = getChatIdFromUrl();
   updateLauncherIndicators();
@@ -1259,18 +1364,24 @@ async function syncCurrentChatRoute() {
     return;
   }
 
+  // 다른 채팅방으로 이동한 즉시 이전 채팅방의 배경 스테이지를 제거해 잔상(겹침)을 원천 차단
   if (cid !== activeChatId) {
+    unmountStage();
     activeChatId = cid;
     activeChatData = null;
-    currentDisplayedUrl = '';
+    const seq = ++routeSyncSeq;
     try {
-      activeChatData = await fetchJson(`/api/chats/${encodeURIComponent(cid)}`);
+      const chatObj = await fetchJson(`/api/chats/${encodeURIComponent(cid)}`);
+      if (seq !== routeSyncSeq || cid !== getChatIdFromUrl()) return;
+      activeChatData = chatObj;
       if (activeChatData?.characterIds?.[0]) {
         selectedCharId = activeChatData.characterIds[0];
       }
     } catch (err) {
       logWarn('채팅 정보 조회 실패:', err);
     }
+    updateLauncherIndicators();
+    if (modalEl && renderModalBody) renderModalBody();
   }
 
   if (!isEnabledForChat(cid)) {
@@ -1278,19 +1389,29 @@ async function syncCurrentChatRoute() {
     return;
   }
 
-  ensureStageMounted();
   const cachedUrl = state.chatBgCache?.[cid];
   const metaBg = activeChatData?.metadata?.background;
-  const restoreUrl =
-    (cachedUrl && isSafeSameOriginUrl(cachedUrl) ? cachedUrl : '') ||
-    (typeof metaBg === 'string' && metaBg.includes('/gallery/file/') && isSafeSameOriginUrl(metaBg) ? metaBg : '');
+  const candidateUrl =
+    (cachedUrl && urlBelongsToChatCharacters(cachedUrl, activeChatData) ? cachedUrl : '') ||
+    (typeof metaBg === 'string' && metaBg.includes('/gallery/file/') && urlBelongsToChatCharacters(metaBg, activeChatData)
+      ? metaBg
+      : '');
 
-  if (restoreUrl && restoreUrl !== currentDisplayedUrl) {
-    crossfadeToUrl(restoreUrl, { persist: false, chatId: cid });
+  if (!candidateUrl) {
+    // 이 채팅방에 아직 적용된 인물 갤러리 배경이 없으면 마리나라 원래 채팅방 배경을 그대로 노출
+    unmountStage();
+    return;
+  }
+
+  ensureStageMounted();
+  if (candidateUrl !== currentDisplayedUrl) {
+    crossfadeToUrl(candidateUrl, { persist: false, chatId: cid });
+  } else {
+    applyStageCssVars(stageEl, cid);
   }
 }
 
-// ---------- 플로팅 단일 런처 버튼 (상단 툴바 아이콘 제거, 드래그 이동 지원) ----------
+// ---------- 플로팅 단일 런처 버튼 (드래그 이동 지원) ----------
 
 let fabBtn = null;
 
@@ -1374,7 +1495,7 @@ function ensureLaunchers() {
 function updateLauncherIndicators() {
   if (!fabBtn) return;
   const cid = getChatIdFromUrl();
-  const active = cid ? isEnabledForChat(cid) : state.enabled;
+  const active = cid ? isEnabledForChat(cid) : false;
   fabBtn.dataset.on = active ? '1' : '0';
   fabBtn.dataset.busy = (busyPicking || batchJob.running || busyMatching) ? '1' : '0';
 }
@@ -1417,8 +1538,10 @@ async function openModal() {
   }
 
   await Promise.all([loadConnections(true), loadCharacters(true)]);
-  if (!selectedCharId) {
-    selectedCharId = activeChatData?.characterIds?.[0] || charactersCache[0]?.id || '';
+  if (activeChatData?.characterIds?.[0]) {
+    selectedCharId = activeChatData.characterIds[0];
+  } else if (!selectedCharId) {
+    selectedCharId = charactersCache[0]?.id || '';
   }
 
   const backdrop = document.createElement('div');
@@ -1436,7 +1559,8 @@ async function openModal() {
   header.className = 'cgbg-header';
   const title = document.createElement('div');
   title.className = 'cgbg-title';
-  title.textContent = '갤러리 배경 디렉터 v1.0.3';
+  const roomTitle = activeChatData?.name ? ` — ${activeChatData.name}` : '';
+  title.textContent = `갤러리 배경 디렉터 v1.0.4${roomTitle}`;
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'cgbg-close';
@@ -1449,7 +1573,7 @@ async function openModal() {
   const tabSettings = document.createElement('button');
   tabSettings.type = 'button';
   tabSettings.className = 'cgbg-tab';
-  tabSettings.textContent = '모델 및 배경 설정';
+  tabSettings.textContent = '채팅방 · 모델 설정';
   const tabGallery = document.createElement('button');
   tabGallery.type = 'button';
   tabGallery.className = 'cgbg-tab';
@@ -1487,13 +1611,33 @@ async function openModal() {
     statusBox.appendChild(statusSpan);
 
     if (activeChatId) {
+      const btnGroup = document.createElement('div');
+      btnGroup.className = 'cgbg-row-left';
+
+      if (state.chatBgCache?.[activeChatId] || currentDisplayedUrl) {
+        const clearBgBtn = document.createElement('button');
+        clearBgBtn.type = 'button';
+        clearBgBtn.className = 'cgbg-btn cgbg-btn-sm';
+        clearBgBtn.textContent = '원래 채팅 배경으로 복원';
+        clearBgBtn.onclick = () => {
+          clearChatGalleryBackground(activeChatId);
+          setStatus('이 채팅방의 인물 배경 덮어쓰기를 해제했습니다.');
+          renderBody();
+        };
+        btnGroup.appendChild(clearBgBtn);
+      }
+
       const repickBtn = document.createElement('button');
       repickBtn.type = 'button';
       repickBtn.className = 'cgbg-btn cgbg-btn-primary cgbg-btn-sm';
       repickBtn.textContent = '지금 턴 배경 즉시 선택';
       repickBtn.disabled = busyPicking;
-      repickBtn.onclick = () => pickBackgroundForTurn(activeChatId, null, { manual: true });
-      statusBox.appendChild(repickBtn);
+      repickBtn.onclick = async () => {
+        await pickBackgroundForTurn(activeChatId, null, { manual: true });
+        if (renderModalBody) renderModalBody();
+      };
+      btnGroup.appendChild(repickBtn);
+      statusBox.appendChild(btnGroup);
     }
     body.appendChild(statusBox);
 
@@ -1536,13 +1680,6 @@ function mkSliderRow(label, min, max, value, unit, onInput) {
 }
 
 function renderSettingsTab(container) {
-  const actCard = document.createElement('div');
-  actCard.className = 'cgbg-card';
-  const actTitle = document.createElement('div');
-  actTitle.className = 'cgbg-card-title';
-  actTitle.textContent = '동작 활성화';
-  actCard.appendChild(actTitle);
-
   const mkSwitch = (labelText, checked, onToggle) => {
     const lbl = document.createElement('label');
     lbl.className = 'cgbg-switch';
@@ -1556,36 +1693,56 @@ function renderSettingsTab(container) {
     return lbl;
   };
 
-  actCard.appendChild(
-    mkSwitch('매 턴 캐릭터 갤러리 자동 배경 전환 켜기 (전역)', state.enabled, val => {
-      state.enabled = val;
-      saveState(true);
-      syncCurrentChatRoute();
-      ensureLaunchers();
-    })
-  );
+  // 1. 채팅방별 활성화 카드
+  const actCard = document.createElement('div');
+  actCard.className = 'cgbg-card';
+  const actTitle = document.createElement('div');
+  actTitle.className = 'cgbg-card-title';
+  actTitle.textContent = activeChatData?.name
+    ? `채팅방별 동작 설정 (현재 방: ${activeChatData.name})`
+    : '채팅방별 동작 설정';
+  actCard.appendChild(actTitle);
 
   if (activeChatId) {
     actCard.appendChild(
-      mkSwitch('현재 열린 채팅방에서 사용', !state.disabledChats?.[activeChatId], val => {
-        if (val) delete state.disabledChats[activeChatId];
-        else state.disabledChats[activeChatId] = true;
+      mkSwitch('이 채팅방에서 캐릭터 갤러리 자동 배경 사용', isEnabledForChat(activeChatId), val => {
+        setChatEnabled(activeChatId, val);
         saveState(true);
         syncCurrentChatRoute();
+        updateLauncherIndicators();
       })
     );
   }
 
+  const modeField = document.createElement('div');
+  modeField.className = 'cgbg-field';
+  const modeLbl = document.createElement('div');
+  modeLbl.className = 'cgbg-label';
+  modeLbl.textContent = '새 채팅방 기본 작동 방식';
+  const modeSel = document.createElement('select');
+  modeSel.className = 'cgbg-select';
+  for (const [val, txt] of [
+    ['per-chat', '채팅방별 개별 켜기 (내가 켠 채팅방에서만 인물 배경 작동 · 다른 방은 원래 배경 유지)'],
+    ['all-except', '모든 채팅방 기본 켜기 (꺼 둔 채팅방만 제외)']
+  ]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = txt;
+    if (state.activationMode === val) o.selected = true;
+    modeSel.appendChild(o);
+  }
+  modeSel.onchange = () => {
+    state.activationMode = modeSel.value;
+    saveState(true);
+    syncCurrentChatRoute();
+    if (renderModalBody) renderModalBody();
+  };
+  modeField.append(modeLbl, modeSel);
+  actCard.appendChild(modeField);
+
   actCard.appendChild(
     mkSwitch('마리나라 갤러리에 이미지 업로드 시 원본 한글 파일명 자동 보존', state.autoPreserveUploadNames, val => {
       state.autoPreserveUploadNames = val;
-      saveState(true);
-    })
-  );
-
-  actCard.appendChild(
-    mkSwitch('매 턴마다 적극적으로 다른 이미지로 전환 (끄면 분위기 유지 시 현재 배경 유지)', state.eagerSwitch, val => {
-      state.eagerSwitch = val;
       saveState(true);
     })
   );
@@ -1617,6 +1774,98 @@ function renderSettingsTab(container) {
 
   container.appendChild(actCard);
 
+  // 2. 인물 구도 및 가독성 보정 (채팅방별 독립 설정 지원)
+  const cfg = getEffectiveVisualConfig(activeChatId);
+  const viewCard = document.createElement('div');
+  viewCard.className = 'cgbg-card';
+  const viewTitle = document.createElement('div');
+  viewTitle.className = 'cgbg-card-title';
+  viewTitle.textContent = cfg.isCustom
+    ? '이 채팅방 전용 인물 구도 · 밝기 설정'
+    : '인물 구도 · 밝기 설정 (기본값)';
+  viewCard.appendChild(viewTitle);
+
+  if (activeChatId) {
+    viewCard.appendChild(
+      mkSwitch('이 채팅방만의 구도·밝기·전환 성향을 다른 방과 별도로 저장', cfg.isCustom, val => {
+        if (val) {
+          const cur = getEffectiveVisualConfig(activeChatId);
+          state.chatConfigs[activeChatId] = {
+            fitMode: cur.fitMode,
+            focalY: cur.focalY,
+            dimOpacity: cur.dimOpacity,
+            blurPx: cur.blurPx,
+            imgOpacity: cur.imgOpacity,
+            eagerSwitch: cur.eagerSwitch
+          };
+        } else {
+          delete state.chatConfigs[activeChatId];
+        }
+        saveState(true);
+        applyStageCssVars(stageEl, activeChatId);
+        if (renderModalBody) renderModalBody();
+      })
+    );
+  }
+
+  viewCard.appendChild(
+    mkSwitch('매 턴마다 적극적으로 다른 이미지로 전환 (끄면 분위기 유지 시 현재 배경 유지)', cfg.eagerSwitch, val => {
+      updateVisualSetting('eagerSwitch', val, activeChatId);
+      saveState(true);
+    })
+  );
+
+  const fitField = document.createElement('div');
+  fitField.className = 'cgbg-field';
+  const fitLbl = document.createElement('div');
+  fitLbl.className = 'cgbg-label';
+  fitLbl.textContent = '일러스트 화면 맞춤 방식';
+  const fitSel = document.createElement('select');
+  fitSel.className = 'cgbg-select';
+  for (const [val, txt] of [
+    ['cover', '화면 꽉 채우기 (모바일·정방형 추천, 세로 초점으로 얼굴 맞춤)'],
+    ['contain-blur', '세로 일러스트 전체 보기 + 양옆 은은한 블러 채움 (PC 와이드 모니터 추천)']
+  ]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = txt;
+    if (cfg.fitMode === val) o.selected = true;
+    fitSel.appendChild(o);
+  }
+  fitSel.onchange = () => {
+    updateVisualSetting('fitMode', fitSel.value, activeChatId);
+    applyStageCssVars(stageEl, activeChatId);
+    saveState(true);
+  };
+  fitField.append(fitLbl, fitSel);
+  viewCard.appendChild(fitField);
+
+  viewCard.append(
+    mkSliderRow('세로 초점(얼굴)', 0, 100, cfg.focalY, '%', n => {
+      updateVisualSetting('focalY', n, activeChatId);
+      applyStageCssVars(stageEl, activeChatId);
+      saveState(false);
+    }),
+    mkSliderRow('어둡기(가독성)', 0, 75, cfg.dimOpacity, '%', n => {
+      updateVisualSetting('dimOpacity', n, activeChatId);
+      applyStageCssVars(stageEl, activeChatId);
+      saveState(false);
+    }),
+    mkSliderRow('배경 흐리기', 0, 16, cfg.blurPx, 'px', n => {
+      updateVisualSetting('blurPx', n, activeChatId);
+      applyStageCssVars(stageEl, activeChatId);
+      saveState(false);
+    }),
+    mkSliderRow('일러스트 투명도', 20, 100, cfg.imgOpacity, '%', n => {
+      updateVisualSetting('imgOpacity', n, activeChatId);
+      applyStageCssVars(stageEl, activeChatId);
+      saveState(false);
+    })
+  );
+
+  container.appendChild(viewCard);
+
+  // 3. AI 모델 선택 카드
   const modelCard = document.createElement('div');
   modelCard.className = 'cgbg-card';
   const modelTitle = document.createElement('div');
@@ -1678,63 +1927,6 @@ function renderSettingsTab(container) {
   );
 
   container.appendChild(modelCard);
-
-  const viewCard = document.createElement('div');
-  viewCard.className = 'cgbg-card';
-  const viewTitle = document.createElement('div');
-  viewTitle.className = 'cgbg-card-title';
-  viewTitle.textContent = '인물 구도 및 가독성 보정';
-  viewCard.appendChild(viewTitle);
-
-  const fitField = document.createElement('div');
-  fitField.className = 'cgbg-field';
-  const fitLbl = document.createElement('div');
-  fitLbl.className = 'cgbg-label';
-  fitLbl.textContent = '일러스트 화면 맞춤 방식';
-  const fitSel = document.createElement('select');
-  fitSel.className = 'cgbg-select';
-  for (const [val, txt] of [
-    ['cover', '화면 꽉 채우기 (모바일·정방형 추천, 세로 초점으로 얼굴 맞춤)'],
-    ['contain-blur', '세로 일러스트 전체 보기 + 양옆 은은한 블러 채움 (PC 와이드 모니터 추천)']
-  ]) {
-    const o = document.createElement('option');
-    o.value = val;
-    o.textContent = txt;
-    if (state.fitMode === val) o.selected = true;
-    fitSel.appendChild(o);
-  }
-  fitSel.onchange = () => {
-    state.fitMode = fitSel.value;
-    applyStageCssVars();
-    saveState(true);
-  };
-  fitField.append(fitLbl, fitSel);
-  viewCard.appendChild(fitField);
-
-  viewCard.append(
-    mkSliderRow('세로 초점(얼굴)', 0, 100, state.focalY, '%', n => {
-      state.focalY = n;
-      applyStageCssVars();
-      saveState(false);
-    }),
-    mkSliderRow('어둡기(가독성)', 0, 75, state.dimOpacity, '%', n => {
-      state.dimOpacity = n;
-      applyStageCssVars();
-      saveState(false);
-    }),
-    mkSliderRow('배경 흐리기', 0, 16, state.blurPx, 'px', n => {
-      state.blurPx = n;
-      applyStageCssVars();
-      saveState(false);
-    }),
-    mkSliderRow('일러스트 투명도', 20, 100, state.imgOpacity, '%', n => {
-      state.imgOpacity = n;
-      applyStageCssVars();
-      saveState(false);
-    })
-  );
-
-  container.appendChild(viewCard);
 }
 
 async function renderGalleryTab(container) {
@@ -2015,14 +2207,17 @@ async function renderGalleryTab(container) {
         setStatus(`이름·키워드 저장됨: ${fileLabel(item)}`);
       };
 
-      if (activeChatId) {
+      if (activeChatId && activeChatData?.characterIds?.includes(selectedCharId)) {
         const applyBtn = document.createElement('button');
         applyBtn.type = 'button';
         applyBtn.className = 'cgbg-btn cgbg-btn-sm';
-        applyBtn.textContent = '배경 적용';
+        applyBtn.textContent = '이 방 배경 적용';
         applyBtn.onclick = () => {
+          setChatEnabled(activeChatId, true);
+          saveState(true);
           crossfadeToUrl(item.url, { chatId: activeChatId });
-          setStatus(`수동 배경 적용됨: ${fileLabel(item)}`);
+          updateLauncherIndicators();
+          setStatus(`이 채팅방 배경 적용됨: ${fileLabel(item)}`);
         };
         actions.appendChild(applyBtn);
       }
@@ -2092,11 +2287,11 @@ const routePollId = timerFn(() => {
   if (cid !== activeChatId || (cid && isEnabledForChat(cid) && (!stageEl || !stageEl.isConnected))) {
     syncCurrentChatRoute();
   }
-}, 1400);
+}, 900);
 
 await syncCurrentChatRoute();
 ensureLaunchers();
-logInfo('v1.0.3 초기화 완료');
+logInfo('v1.0.4 초기화 완료');
 
 const cleanup = () => {
   alive = false;
